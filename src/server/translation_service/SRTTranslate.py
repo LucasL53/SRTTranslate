@@ -1,10 +1,13 @@
 import os
+from collections import Counter
+from functools import lru_cache
+
 import pysrt
 import xml.etree.ElementTree as ET
 from deepl import Translator
 from .TargetLanguage import TargetLanguage
 
-def srt_translate(srt_file: str, target_lang: TargetLanguage):
+def srt_translate(srt_file: str, target_lang: TargetLanguage, *, cache=None):
     """
     Takes the srt file and breaks it into sentences,
     maps the sentences to the range of timestamps and reverse indexes,
@@ -13,18 +16,20 @@ def srt_translate(srt_file: str, target_lang: TargetLanguage):
 
     Args:
         srt_file (str): Path to the original SRT file.
-        target_lang (str): The target language code (e.g. 'JA' for Japanese).
+        target_lang: TargetLanguage member or language code (e.g. 'JA').
+        cache: Optional cache returned by make_translation_cache().
 
     Returns:
         list: A list of translated sentences with their original timestamps.
     """
     try:
-        check_deepl_quota()
+        if cache is None:
+            check_deepl_quota()
         subs = validate_srt_file(srt_file)
         print(f"Translating {len(subs)} subtitles from {srt_file} to {target_lang}")
 
         sentences = break_into_sentences(subs)
-        translated_sentences = translate_sentences(sentences, target_lang)
+        translated_sentences = translate_sentences(sentences, target_lang, cache=cache)
         translated_subs = map_sentences_back_split(sentences, translated_sentences)
 
         return translated_subs
@@ -108,7 +113,16 @@ def break_into_sentences(subs):
     return sentences
 
 
-def translate_sentences(sentences, target_lang):
+def make_translation_cache(maxsize=16):
+    """Return a caller-owned cache of whole subtitle translations.
+
+    Keep one per user or session. Entries contain subtitle text in memory
+    until evicted or cleared with cache_clear().
+    """
+    return lru_cache(maxsize=maxsize)(_translate_for_cache)
+
+
+def translate_sentences(sentences, target_lang, *, cache=None):
     """
     Translates a list of sentences transformed into xml into a string.
     
@@ -119,9 +133,6 @@ def translate_sentences(sentences, target_lang):
     Returns:
         text (str): The translated text.
     """
-    # Instantiate the DeepL translator
-    translator = Translator(os.environ["DEEPL_AUTH_KEY"])
-
     # Build proper XML with root element
     xml_parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<subtitles>"]
     
@@ -140,7 +151,15 @@ def translate_sentences(sentences, target_lang):
     xml_parts.append("</subtitles>")
     xml_string = "\n".join(xml_parts)
 
-    # Translate all sentences at once
+    if cache is None:
+        return _translate_xml(xml_string, target_lang)
+    if isinstance(target_lang, TargetLanguage):
+        target_lang = target_lang.value
+    return cache(xml_string, target_lang)
+
+
+def _translate_xml(xml_string, target_lang):
+    translator = Translator(os.environ["DEEPL_AUTH_KEY"])
     translated_sentences = translator.translate_text(
         xml_string,
         target_lang=target_lang,
@@ -149,6 +168,26 @@ def translate_sentences(sentences, target_lang):
     )
 
     return translated_sentences.text
+
+
+def _translate_for_cache(xml_string, target_lang):
+    # A cache hit needs neither a usage request nor a translation request.
+    check_deepl_quota()
+    text = _translate_xml(xml_string, target_lang)
+
+    # Remapping looks up each caption by ID. Reject incomplete translations
+    # before the LRU cache can store them or evict a previous result.
+    source = ET.fromstring(xml_string)
+    translated = ET.fromstring(text)
+    expected = Counter(item.get("id") for item in source.findall("subtitle"))
+    captions = translated.findall("subtitle")
+    if (
+        translated.tag != "subtitles"
+        or Counter(item.get("id") for item in captions) != expected
+        or any(not (item.text or "").strip() for item in captions)
+    ):
+        raise SRTTranslationError("Incomplete subtitle translation")
+    return text
 
 
 def split_text_into_chunks(text, n_chunks, m_chunks = 1):
